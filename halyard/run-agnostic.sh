@@ -31,5 +31,5 @@ exec omp --print --mode json \
   --model "$M" --smol "$M" --slow "$M" --plan "$M" \
   --tools read,write,edit,bash,eval,grep,glob,find,task,wait,todo \
   --no-lsp --auto-approve --no-title \
-  --max-cost "${HZ_MAX_COST:-6}" --max-time "${HZ_MAX_TIME:-45m}" \
+  --max-cost "${HZ_MAX_COST:-4}" --max-time "${HZ_MAX_TIME:-60m}" \
   "@$PROMPT_FILE" < /dev/null
