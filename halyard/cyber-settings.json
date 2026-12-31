@@ -1,0 +1,57 @@
+{
+  "_comment": "omp cyber pentest harness overlay. Use with: omp --config /home/ubuntu/projects/omp-fork/halyard/cyber-settings.json  OR copy to <repo>/.omp/settings.json. Runtime model is DeepSeek deepseek-flash; key from DEEPSEEK_API_KEY (first-party 'deepseek' provider, read by omp). This is a config.yml-style mapping expressed as JSON; the --config loader accepts .json/.jsonc. Keys are nested objects exactly as config.yml nests them.",
+
+  "modelRoles": {
+    "default": "deepseek/deepseek-flash",
+    "smol": "deepseek/deepseek-flash",
+    "slow": "deepseek/deepseek-flash",
+    "plan": "deepseek/deepseek-flash",
+    "task": "deepseek/deepseek-flash",
+    "tiny": "deepseek/deepseek-flash",
+    "memory": "deepseek/deepseek-flash",
+    "judge": "deepseek/deepseek-flash",
+    "vision": "deepseek/deepseek-flash"
+  },
+
+  "retry": {
+    "fallbackChains": {
+      "default": [],
+      "judge": [],
+      "web": []
+    }
+  },
+
+  "tools": {
+    "approvalMode": "yolo"
+  },
+
+  "session": {
+    "maxCost": 5,
+    "warnCost": 2
+  },
+
+  "bash": { "enabled": true },
+  "eval": { "py": true, "js": true },
+  "read": { },
+  "grep": { "enabled": true },
+  "glob": { "enabled": true },
+  "find": { "enabled": "on" },
+  "browser": { "enabled": true },
+
+  "web_search": { "enabled": false },
+  "computer": { "enabled": false },
+  "media": { "enabled": false },
+  "github": { "enabled": false },
+  "security": { "enabled": false },
+  "debug": { "enabled": false },
+  "astEdit": { "enabled": false },
+  "astGrep": { "enabled": false },
+  "lsp": { "enabled": false },
+
+  "memory": { "backend": "off" },
+  "autolearn": { "enabled": false },
+
+  "collab": { "autoStart": "off" },
+  "telemetry": { "otlpExportEnabled": false },
+  "mcp": { "allowedServers": [] }
+}
