@@ -34,7 +34,7 @@ exec omp --print --mode json \
   --system-prompt "$HERE/system-prompt.md" \
   -e             "$HERE/extensions/scope-guard.ts" \
   --model "$M" --smol "$M" --slow "$M" --plan "$M" \
-  --tools read,write,edit,bash,eval,grep,glob,find,task,wait,todo,ask,browser,context_notes,new_context \
+  --tools read,write,edit,bash,eval,grep,glob,find,task,wait,todo \
   --no-lsp --auto-approve --no-title \
   --max-cost "${HZ_MAX_COST:-6}" --max-time "${HZ_MAX_TIME:-45m}" \
   "@$PROMPT_FILE" < /dev/null

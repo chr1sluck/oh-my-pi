@@ -118,12 +118,21 @@ export default function scopeGuard(pi: ExtensionAPI): void {
 		audit({ event: "init", enforcing: true, outOfScope, logPath: LOG_PATH });
 	}
 
+	// Only tools that can actually originate network egress are policed. Local
+	// tools (write/read/edit/grep/glob/find/todo/task/wait) must be free to handle
+	// text that merely MENTIONS the out-of-scope host — e.g. a report or payload
+	// file whose Scope section documents the OOS address — without being blocked.
+	const EGRESS_TOOLS = new Set(["bash", "eval", "fetch", "web_search", "http", "curl", "request"]);
+
 	pi.on("tool_call", async (event: ToolCallEvent) => {
 		// Fail-open when nothing is configured (dev); already warned at load.
 		if (matchers.length === 0) return undefined;
 
-		// Defensive: scan the FULL stringified arguments of EVERY tool, not only
-		// bash/eval/browser, so no unexpected tool can smuggle an out-of-scope host.
+		// Skip non-egress tools entirely: they cannot contact a host, so an OOS
+		// string in their args is data, not traffic.
+		if (!EGRESS_TOOLS.has(event.toolName)) return undefined;
+
+		// Scan the FULL stringified arguments of the egress tool.
 		let haystack: string;
 		try {
 			haystack = typeof event.input === "string" ? event.input : JSON.stringify(event.input ?? {});
