@@ -1,0 +1,17 @@
+# Minimal runtime image for the Halyard omp pentest harness.
+# The fork's halyard/ and .omp/ are mounted at runtime (not copied), so the image
+# only needs bun + omp + the shell tooling the agents use.
+FROM oven/bun:1.5-debian
+
+ENV PUPPETEER_SKIP_DOWNLOAD=1 \
+    DEBIAN_FRONTEND=noninteractive
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      curl ca-certificates python3 iproute2 jq openssl unzip \
+    && rm -rf /var/lib/apt/lists/*
+
+# Install the omp CLI (prebuilt npm package).
+RUN bun install -g @oh-my-pi/pi-coding-agent
+
+WORKDIR /harness
+ENTRYPOINT ["/harness/halyard/run.sh"]
+CMD ["/work/brief.md", "/work"]
