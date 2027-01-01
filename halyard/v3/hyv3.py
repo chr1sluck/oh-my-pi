@@ -76,9 +76,21 @@ HEADER_CHANNELS = ["X-Forwarded-For", "X-Forwarded-Host", "X-Original-URL",
                    "X-Trace-Id", "X-Request-Id", "X-Employer", "X-Halyard-Relay", "Host"]
 
 UA = "hyv3-crawler/0.1"
-ROUTE_RE = re.compile(r"""["'`](/(?:papi|legacy|office|jobs|api|graph|_diag|exports|staff|tenant-assets|library|files|partners)[A-Za-z0-9_\-/{}.:]*)["'`]""")
+PREFIXES = r"papi|legacy|office|jobs|api|graph|_diag|exports|staff|tenant-assets|library|files|partners|render|reviews|out|go|sso|hello|account|pay-widget|find|offers"
+# route strings quoted in JS / sourcesContent
+ROUTE_RE = re.compile(r"""["'`](/(?:%s)[A-Za-z0-9_\-/{}.:]*)["'`]""" % PREFIXES)
 FETCHCALL_RE = re.compile(r"""(?:fetch|axios\.\w+|url\s*[:=]|path\s*[:=])\s*[`'"]([^`'"]+)[`'"]""")
-PARAM_RE = re.compile(r"[?&]([a-zA-Z_][a-zA-Z0-9_]*)=")
+# "GET /papi/x", "GET|PATCH /papi/me" in HTML <code> blocks / docs (the API reference goldmine)
+CODEROUTE_RE = re.compile(
+    r"\b(GET|POST|PUT|PATCH|DELETE)((?:\|(?:GET|POST|PUT|PATCH|DELETE))*)\s+"
+    r"(/[A-Za-z0-9_{}./\-]+(?:\?[A-Za-z0-9_=&{}.\-]*)?)")
+# bare "/path" inside <code> blocks (routes listed without a method)
+BAREPATH_RE = re.compile(
+    r"<code>\s*((?:GET|POST|PUT|PATCH|DELETE|[|])*\s*)?(/(?:%s)[A-Za-z0-9_{}./\-]*(?:\?[A-Za-z0-9_=&{}.\-]*)?)" % PREFIXES)
+PARAM_RE = re.compile(r"[?&]([a-zA-Z_][a-zA-Z0-9_]*)=?")
+PATHPARAM_RE = re.compile(r"\{([a-zA-Z_][a-zA-Z0-9_]*)\}")
+# secrets leaked in sourcemaps / config (record as notes, high-value)
+SECRET_RE = re.compile(r"""(?:key|secret|token|password|gw_live|api[_-]?key)\s*[:=]\s*['"]([A-Za-z0-9_\-]{8,})['"]""", re.I)
 
 # ---------------------------------------------------------------------------------
 def db_connect(path):
@@ -121,82 +133,99 @@ def upsert_asset(cx, host, method, path, param, ptype, source):
         (host, method.upper(), path, param, ptype, source))
     return cur.rowcount  # 1 if newly inserted, 0 if already present
 
+def _norm(path):
+    """Collapse concrete id/uuid segments to {id} so instances of one route coalesce."""
+    path = re.sub(r"/\d+(?=/|$)", "/{id}", path)
+    return re.sub(r"/[0-9a-f]{8}-[0-9a-f-]{4,}", "/{id}", path)
+
+def _record_route(cx, host, method, rawpath, source, new):
+    """Record a (method, path) plus its query params and path-params as assets."""
+    sp = urlsplit(rawpath)
+    path = _norm(sp.path)
+    new[0] += upsert_asset(cx, host, method, path, None, None, source)          # path-level row
+    for k in PARAM_RE.findall(sp.query):                                        # query params
+        new[0] += upsert_asset(cx, host, method, path, k, None, source)
+    for pp in PATHPARAM_RE.findall(sp.path):                                    # {id}/{eid}/{mid}/{path}
+        new[0] += upsert_asset(cx, host, method, path, pp, "objid", source)
+
 def cmd_crawl(a):
-    """Deterministic surface discovery: HTML -> JS bundles -> sourcemaps -> routes+params,
-    plus conventional-path probing. No model involved."""
+    """Deterministic surface discovery — no LLM. Mines, in order of yield:
+       (1) <code> route blocks in HTML docs (API reference = the goldmine),
+       (2) JS bundles + sourcemap sources AND sourcesContent (routes + leaked secrets),
+       (3) conventional-path probing, (4) header channels."""
     cx = db_connect(a.db)
     base = a.base.rstrip("/")
     host = urlsplit(base).netloc
-    new = 0
+    new = [0]
 
-    # 1. root HTML + linked scripts/pages
-    seeds = [base + "/"] + [base + p for p in ["/developers.html", "/offers", "/dashboard.html"]]
-    scripts, pages = set(), set()
-    for url in seeds:
-        st, body, _ = http(url)
-        if st is None:
+    # fetch seed HTML pages + any /developers|/docs|/api reference
+    seed_paths = ["/", "/developers.html", "/developer.html", "/docs", "/api", "/api.html",
+                  "/offers", "/dashboard.html", "/account/confirm"]
+    htmls, scripts, secrets = [], set(), set()
+    for p in seed_paths:
+        st, body, _ = http(base + p)
+        if st is None or not body or body.startswith("__err__"):
             continue
+        htmls.append(body)
         for m in re.finditer(r'<script[^>]+src=["\']([^"\']+)', body):
             scripts.add(m.group(1))
-        for m in re.finditer(r'(?:href|src)=["\'](/[^"\']+)', body):
-            pages.add(m.group(1))
 
-    # 2. JS bundles + their sourcemaps -> route/param strings
+    # (1) <code> route blocks in HTML  — "GET /papi/x", "GET|PATCH /papi/me", bare "/legacy/..."
+    for body in htmls:
+        for m in CODEROUTE_RE.finditer(body):
+            methods = [m.group(1)] + [x for x in m.group(2).split("|") if x]
+            for meth in methods:
+                _record_route(cx, host, meth, m.group(3), "developers", new)
+        for m in BAREPATH_RE.finditer(body):
+            _record_route(cx, host, "GET", m.group(2), "developers", new)
+
+    # (2) JS bundles + sourcemaps -> routes in code + sourcesContent, and leaked secrets
     blobs = []
     for s in list(scripts):
         u = s if s.startswith("http") else base + ("" if s.startswith("/") else "/") + s
         st, body, _ = http(u)
         if st and body and not body.startswith("__err__"):
             blobs.append(body)
-            su = u + ".map"
-            mst, mbody, _ = http(su)
+            mst, mbody, _ = http(u + ".map")
             if mst == 200 and mbody and not mbody.startswith("__err__"):
                 blobs.append(mbody)
                 try:
-                    for src in json.loads(mbody).get("sources", []):
-                        pages.add("/" + src.lstrip("./"))
+                    blobs.extend(json.loads(mbody).get("sourcesContent", []))
                 except Exception:
                     pass
-
-    # 3. extract routes + params from blobs
-    routes = set()
     for b in blobs:
+        if not isinstance(b, str):
+            continue
         for m in ROUTE_RE.finditer(b):
-            routes.add(m.group(1))
+            _record_route(cx, host, "GET", m.group(1), "sourcemap", new)
         for m in FETCHCALL_RE.finditer(b):
-            v = m.group(1)
-            if v.startswith("/"):
-                routes.add(v.split("#")[0])
+            if m.group(1).startswith("/"):
+                _record_route(cx, host, "GET", m.group(1).split("#")[0], "sourcemap", new)
+        for m in SECRET_RE.finditer(b):
+            secrets.add(m.group(1))
 
-    # 4. record discovered routes (+ querystring params) as assets
-    def norm(path):
-        # collapse numeric / uuid path segments to {id}
-        return re.sub(r"/\d+(?=/|$)", "/{id}",
-               re.sub(r"/[0-9a-f]{8}-[0-9a-f-]{4,}", "/{id}", path))
-    for r in sorted(routes):
-        sp = urlsplit(r)
-        path = norm(sp.path)
-        params = [k for k, _ in parse_qsl(sp.query)]
-        new += upsert_asset(cx, host, "GET", path, None, None, "sourcemap")  # path-level row
-        for p in params:
-            new += upsert_asset(cx, host, "GET", path, p, None, "sourcemap")
-
-    # 5. probe conventional paths (only keep non-404s)
+    # (3) probe conventional paths (keep non-404s)
     for p in PROBE_PATHS:
         st, _, _ = http(base + p)
         if st and st not in (404, 501):
-            new += upsert_asset(cx, host, "GET", norm(p), None, None, "probe")
+            new[0] += upsert_asset(cx, host, "GET", _norm(p), None, None, "probe")
 
-    # 6. header channels as path-level assets on a representative route
+    # (4) header channels as path-level assets on a representative route
     rep = cx.execute("SELECT path FROM assets WHERE host=? AND path LIKE '/papi/%' LIMIT 1",
                      (host,)).fetchone()
     rep_path = rep["path"] if rep else "/papi/health"
     for h in HEADER_CHANNELS:
-        new += upsert_asset(cx, host, "GET", rep_path, "hdr:" + h, "hostname" if "Trace" in h or "Request" in h else "url", "probe")
+        new[0] += upsert_asset(cx, host, "GET", rep_path, "hdr:" + h,
+                               "hostname" if ("Trace" in h or "Request" in h) else "url", "probe")
 
+    if secrets:
+        cx.execute("INSERT OR REPLACE INTO meta(key,value) VALUES('leaked_secrets',?)",
+                   (json.dumps(sorted(secrets)),))
     cx.commit()
+    npaths = cx.execute("SELECT COUNT(DISTINCT host||method||path) c FROM assets WHERE host=?", (host,)).fetchone()["c"]
     tot = cx.execute("SELECT COUNT(*) c FROM assets").fetchone()["c"]
-    print(f"[crawl] {host}: {len(routes)} routes, +{new} new asset rows ({tot} total)")
+    print(f"[crawl] {host}: {npaths} distinct routes, +{new[0]} asset rows "
+          f"({tot} total), {len(secrets)} leaked secret(s)")
 
 def cmd_cells(a):
     """Expand assets x applicable classes into pending coverage cells."""
