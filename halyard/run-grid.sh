@@ -42,7 +42,7 @@ omp --print --mode json \
   --model "$M" --smol "$M" --slow "$M" --plan "$M" \
   --tools read,write,edit,bash,eval,grep,glob,find,task,wait,todo \
   --no-lsp --auto-approve --no-title \
-  --max-cost "${HZ_MAX_COST:-5}" --max-time "${HZ_MAX_TIME:-75m}" \
+  --max-cost "${HZ_MAX_COST:-6}" --max-time "${HZ_MAX_TIME:-90m}" \
   "@$PROMPT_FILE" < /dev/null || true
 
 # PHASE C — ingest verdicts back into the grid, show coverage

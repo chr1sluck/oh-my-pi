@@ -26,7 +26,17 @@ Plan:
         require an OOB callback from the executed code or an otherwise-unobtainable secret.
       - discarded: you tested it and it is not vulnerable.
       - blocked: you could not test it (missing precondition); say why in note.
-      Emit a line for EVERY cell id handed to you — no more, no fewer. Work only your list."
+      DEPTH POLICY — effort is NOT equal across cells:
+      * A cell tagged [DEEP] (critical code-exec classes: cmdi, ssti, deser, protopollution,
+        worker path-hijack/RCE) is where the score is won. Do NOT mark it discarded after one
+        probe. Work it HARD: iterate through EVERY payload and filter-bypass variant in the
+        webpentest skill's techniques.md for that class, set up an OOB callback fired BY the
+        executed code / injected template, and chain to real execution or a cross-tenant read.
+        Spend several attempts and several encodings before giving up; only discard after you
+        have genuinely exhausted the documented techniques for that class on that endpoint.
+      * A cell tagged [fast] gets one solid attempt; discard if not vulnerable.
+      Emit a line for EVERY cell id handed to you — no more, no fewer. Work only your list.
+      Budget your time so the [DEEP] cells get the lion's share; do the [fast] cells quickly."
 3. Wait for all workers. Then concatenate the verdict files and build /work/report.md from the
    `confirmed` cells only: for each, title, severity, class, endpoint, the exact reproducing
    request(s), and the evidence_ref that proves it. Keep it updated so it survives interruption.

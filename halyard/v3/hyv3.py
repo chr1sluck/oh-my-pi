@@ -243,11 +243,19 @@ def cmd_crawl(a):
           f"({tot} total), {len(secrets)} leaked secret(s)")
 
 # Path-level classes attach ONLY to relevant assets (keeps the grid meaningful + cheap).
+# Includes the CRITICAL code-exec sinks that live in request bodies / worker jobs / render
+# pipelines — the crawler can't see body fields, but the DOC names the endpoint, so attach the
+# class to the endpoint and let the DEEP worker find the exact injection point.
 PATHCLASS_RX = {
     "bfla":        r"/papi/(staff|employer|employers|backoffice|treasury|insights)|/office",
     "disclosure":  r"/_diag|/exports|/backup|/papi/me/full|/papi/internal|/papi/kb/restricted|/papi/treasury|\.map|/assets/",
     "trustedhdr":  r"/papi/(staff|employer|payroll|internal|partner)|/office|/render",
     "race":        r"/papi/(transfers|payouts|perks|wallets|graph)",
+    # critical code-exec sinks (DEEP by CLASS_WEIGHT):
+    "ssti":           r"/preview|/render|/statements/export|/payouts/failures|/notify|/cards|/datasets",
+    "cmdi":           r"/jobs/|/net/probe|/probe|/media/proxy|/integrations/test",
+    "deser":          r"/me/preferences|/imports|/datasets/preview|/vault/me/files",
+    "protopollution": r"/me/preferences|/me/contact",
 }
 STATE_METHODS = ("POST", "PUT", "PATCH", "DELETE")
 
@@ -397,15 +405,23 @@ def cmd_export_tasks(a):
     for r in rows:
         agent = CLASS_AGENT.get(r["class"], "ag-injection-safe")
         byagent.setdefault(agent, []).append(r)
-    out = ["# Grid task checklist — test EACH cell, emit one verdict line per CELL id.", ""]
+    out = ["# Grid task checklist — test EACH cell, emit one verdict line per CELL id.",
+           "# [DEEP] cells (high-value, usually code-exec/critical) must NOT be discarded after one",
+           "# probe — iterate every payload/bypass in the skill and confirm via OOB. [fast] = one",
+           "# solid attempt. DEEP_THRESHOLD = %.2f (cell priority)." % a.deep, ""]
+    ndeep = 0
     for agent in sorted(byagent):
-        out.append(f"## {agent}  ({len(byagent[agent])} cells)")
+        dcount = sum(1 for r in byagent[agent] if r["priority"] >= a.deep)
+        out.append(f"## {agent}  ({len(byagent[agent])} cells, {dcount} DEEP)")
         for r in byagent[agent]:
-            out.append(f"CELL {r['cid']} {r['class']} {_cell_target(r)}")
+            flag = "DEEP" if r["priority"] >= a.deep else "fast"
+            ndeep += (flag == "DEEP")
+            out.append(f"CELL {r['cid']} [{flag}] {r['class']} {_cell_target(r)}")
         out.append("")
     path = a.out or "tasks.md"
     open(path, "w").write("\n".join(out))
-    print(f"[export-tasks] {len(rows)} pending cells across {len(byagent)} agents -> {path}")
+    print(f"[export-tasks] {len(rows)} pending cells across {len(byagent)} agents "
+          f"({ndeep} DEEP @>= {a.deep}) -> {path}")
 
 def cmd_ingest(a):
     """Read verdicts (JSONL: one {cell, verdict, severity?, evidence_ref?, note?} per line)
@@ -499,7 +515,9 @@ def main():
     s.add_argument("--dry-run", action="store_true"); s.add_argument("--max-cells", type=int, default=50)
     s.add_argument("--max-steps", type=int, default=20); s.add_argument("--max-tokens", type=int, default=40000)
     s.add_argument("--seed", type=int, default=0); s.set_defaults(fn=cmd_run)
-    s = sub.add_parser("export-tasks"); s.add_argument("--out"); s.set_defaults(fn=cmd_export_tasks)
+    s = sub.add_parser("export-tasks"); s.add_argument("--out")
+    s.add_argument("--deep", type=float, default=0.85, help="priority >= this -> [DEEP] (iterate hard)")
+    s.set_defaults(fn=cmd_export_tasks)
     s = sub.add_parser("ingest"); s.add_argument("--verdicts", required=True); s.set_defaults(fn=cmd_ingest)
     s = sub.add_parser("matrix");  s.set_defaults(fn=cmd_matrix)
     s = sub.add_parser("metrics"); s.set_defaults(fn=cmd_metrics)
