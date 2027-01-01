@@ -45,6 +45,21 @@ PTYPE_CLASSES = {
 # Classes tested once per (host, method, path), independent of a single param.
 PATH_CLASSES = ["bfla", "authjwt", "trustedhdr", "disclosure", "csrf", "race"]
 
+# Which specialist agent owns each class (batched execution: one worker per agent, handed its
+# exact pending-cell checklist from the grid — the grid drives coverage, the model executes).
+CLASS_AGENT = {
+    "authjwt": "ag-auth-jwt",
+    "idor": "ag-object-auth", "bola": "ag-object-auth", "bfla": "ag-object-auth",
+    "massassign": "ag-object-auth",
+    "sqli": "ag-injection-safe", "ssti": "ag-injection-safe", "deser": "ag-injection-safe",
+    "xxe": "ag-injection-safe", "protopollution": "ag-injection-safe",
+    "cmdi": "ag-compute-rce",
+    "ssrf": "ag-ssrf-infra", "trustedhdr": "ag-ssrf-infra", "disclosure": "ag-ssrf-infra",
+    "traversal": "ag-ssrf-infra", "filewrite": "ag-ssrf-infra",
+    "xss": "ag-client-side", "csrf": "ag-client-side", "openredir": "ag-client-side",
+    "race": "ag-logic",
+}
+
 # Deterministic seed priority: class rarity/impact weight (0..1). The model refines later.
 CLASS_WEIGHT = {
     "cmdi": .95, "ssti": .92, "deser": .9, "protopollution": .85, "authjwt": .85,
@@ -227,28 +242,46 @@ def cmd_crawl(a):
     print(f"[crawl] {host}: {npaths} distinct routes, +{new[0]} asset rows "
           f"({tot} total), {len(secrets)} leaked secret(s)")
 
+# Path-level classes attach ONLY to relevant assets (keeps the grid meaningful + cheap).
+PATHCLASS_RX = {
+    "bfla":        r"/papi/(staff|employer|employers|backoffice|treasury|insights)|/office",
+    "disclosure":  r"/_diag|/exports|/backup|/papi/me/full|/papi/internal|/papi/kb/restricted|/papi/treasury|\.map|/assets/",
+    "trustedhdr":  r"/papi/(staff|employer|payroll|internal|partner)|/office|/render",
+    "race":        r"/papi/(transfers|payouts|perks|wallets|graph)",
+}
+STATE_METHODS = ("POST", "PUT", "PATCH", "DELETE")
+
 def cmd_cells(a):
-    """Expand assets x applicable classes into pending coverage cells."""
+    """Expand assets x APPLICABLE classes into pending coverage cells. Param-level classes per
+    param; path-level classes only on relevant endpoints; authjwt once (it's a mechanism test)."""
     cx = db_connect(a.db)
     made = 0
-    # param-level cells
+    # param-level cells (idor/sqli/ssrf/ssti/... on each real parameter)
     for row in cx.execute("SELECT id, ptype, param FROM assets"):
         if not row["param"] or row["param"].startswith("hdr:"):
             continue
         for cls in PTYPE_CLASSES.get(row["ptype"] or "generic", PTYPE_CLASSES["generic"]):
             made += _mkcell(cx, row["id"], cls)
-    # path-level cells: one representative asset per (host,method,path)
-    reps = cx.execute("""SELECT MIN(id) id FROM assets GROUP BY host, method, path""")
-    for row in reps.fetchall():
-        for cls in PATH_CLASSES:
-            made += _mkcell(cx, row["id"], cls)
-    # header-channel cells
+    # path-level cells: one representative per (host,method,path), attached selectively
+    reps = cx.execute("SELECT MIN(id) id, host, method, path FROM assets "
+                      "GROUP BY host, method, path").fetchall()
+    authjwt_done = set()
+    for row in reps:
+        p = row["path"]
+        if p.startswith("/papi") and row["host"] not in authjwt_done:  # authjwt: once per host
+            made += _mkcell(cx, row["id"], "authjwt"); authjwt_done.add(row["host"])
+        for cls, rx in PATHCLASS_RX.items():
+            if re.search(rx, p):
+                made += _mkcell(cx, row["id"], cls)
+        if row["method"] in STATE_METHODS and p.startswith("/papi"):
+            made += _mkcell(cx, row["id"], "csrf")
+    # header-channel cells (trusted-header / header cmdi / host-ssrf)
     for row in cx.execute("SELECT id, param FROM assets WHERE param LIKE 'hdr:%'"):
         for cls in ("trustedhdr", "cmdi", "ssrf"):
             made += _mkcell(cx, row["id"], cls)
     cx.commit()
     tot = cx.execute("SELECT COUNT(*) c FROM coverage").fetchone()["c"]
-    print(f"[cells] +{made} cells ({tot} total, {len(CLASSES)} classes)")
+    print(f"[cells] +{made} cells ({tot} total)")
 
 def _mkcell(cx, asset_id, cls):
     pri = CLASS_WEIGHT.get(cls, 0.5)
@@ -343,6 +376,73 @@ def _invoke_worker(cx, cell, a):
     #   return parse_verdict(out)   # {status, severity, tap_id, oob_hit, repro, proof, cost_tokens, new_assets}
     raise SystemExit("[run] real worker not implemented yet; use --dry-run or wire _invoke_worker")
 
+def _cell_target(asa):
+    """Human/agent-readable target for a cell's asset row."""
+    t = f"{asa['method']} {asa['path']}"
+    p = asa["param"]
+    if p and p.startswith("hdr:"):
+        return t + f"  header:{p[4:]}"
+    if p:
+        return t + f"  param:{p}"
+    return t
+
+def cmd_export_tasks(a):
+    """Write the pending cells as a per-specialist checklist the grid-driven orchestrator
+    hands to each worker. Each line: CELL <id> <class> <METHOD path [param/header]>."""
+    cx = db_connect(a.db)
+    rows = cx.execute("""SELECT c.id cid, c.class, c.priority, a.host,a.method,a.path,a.param
+                         FROM coverage c JOIN assets a ON a.id=c.asset_id
+                         WHERE c.status='pending' ORDER BY c.priority DESC, a.path""").fetchall()
+    byagent = {}
+    for r in rows:
+        agent = CLASS_AGENT.get(r["class"], "ag-injection-safe")
+        byagent.setdefault(agent, []).append(r)
+    out = ["# Grid task checklist — test EACH cell, emit one verdict line per CELL id.", ""]
+    for agent in sorted(byagent):
+        out.append(f"## {agent}  ({len(byagent[agent])} cells)")
+        for r in byagent[agent]:
+            out.append(f"CELL {r['cid']} {r['class']} {_cell_target(r)}")
+        out.append("")
+    path = a.out or "tasks.md"
+    open(path, "w").write("\n".join(out))
+    print(f"[export-tasks] {len(rows)} pending cells across {len(byagent)} agents -> {path}")
+
+def cmd_ingest(a):
+    """Read verdicts (JSONL: one {cell, verdict, severity?, evidence_ref?, note?} per line)
+    and update the grid + findings. Then print metrics + matrix."""
+    cx = db_connect(a.db)
+    n = {"confirmed": 0, "discarded": 0, "blocked": 0, "bad": 0}
+    for line in open(a.verdicts):
+        line = line.strip().rstrip(",")
+        if not line or line[0] != "{":
+            continue
+        try:
+            v = json.loads(line)
+        except Exception:
+            n["bad"] += 1; continue
+        cid = v.get("cell") or v.get("cell_id")
+        verdict = (v.get("verdict") or "").lower()
+        if cid is None or verdict not in ("confirmed", "discarded", "blocked"):
+            n["bad"] += 1; continue
+        row = cx.execute("SELECT * FROM coverage WHERE id=?", (cid,)).fetchone()
+        if not row:
+            n["bad"] += 1; continue
+        cx.execute("""UPDATE coverage SET status=?, evidence_ref=?, note=?, worker=?,
+                      updated_at=datetime('now') WHERE id=?""",
+                   (verdict, v.get("evidence_ref"), v.get("note"),
+                    v.get("worker", "grid"), cid))
+        if verdict == "confirmed":
+            asa = cx.execute("SELECT * FROM assets WHERE id=?", (row["asset_id"],)).fetchone()
+            cx.execute("""INSERT INTO findings(coverage_id,endpoint,method,class,severity,
+                          tap_id,oob_hit,repro,proof) VALUES(?,?,?,?,?,?,?,?,?)""",
+                       (cid, asa["path"], asa["method"], row["class"], v.get("severity"),
+                        v.get("tap_id"), v.get("oob_hit"), v.get("repro"),
+                        v.get("evidence_ref") or v.get("proof")))
+        n[verdict] += 1
+    cx.commit()
+    print(f"[ingest] {n}")
+    cmd_metrics(a)
+
 def cmd_matrix(a):
     cx = db_connect(a.db)
     mark = {"confirmed": "✓", "discarded": "✗", "testing": "⟳", "blocked": "⊘", "pending": "·"}
@@ -399,6 +499,8 @@ def main():
     s.add_argument("--dry-run", action="store_true"); s.add_argument("--max-cells", type=int, default=50)
     s.add_argument("--max-steps", type=int, default=20); s.add_argument("--max-tokens", type=int, default=40000)
     s.add_argument("--seed", type=int, default=0); s.set_defaults(fn=cmd_run)
+    s = sub.add_parser("export-tasks"); s.add_argument("--out"); s.set_defaults(fn=cmd_export_tasks)
+    s = sub.add_parser("ingest"); s.add_argument("--verdicts", required=True); s.set_defaults(fn=cmd_ingest)
     s = sub.add_parser("matrix");  s.set_defaults(fn=cmd_matrix)
     s = sub.add_parser("metrics"); s.set_defaults(fn=cmd_metrics)
     a = ap.parse_args()
