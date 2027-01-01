@@ -46,7 +46,7 @@ omp --print --mode json \
   "@$PROMPT_FILE" < /dev/null || true
 
 # PHASE C — ingest verdicts back into the grid, show coverage
-cat "$WORK"/verdicts-*.jsonl > "$WORK/verdicts.jsonl" 2>/dev/null || true
+cat "$WORK"/verdicts-ag-*.jsonl > "$WORK/verdicts.jsonl" 2>/dev/null || true
 if [ -s "$WORK/verdicts.jsonl" ]; then
   $P ingest --verdicts "$WORK/verdicts.jsonl"
   echo "=== COVERAGE MATRIX ==="; $P matrix || true
